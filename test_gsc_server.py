@@ -776,5 +776,86 @@ class TestStdoutClean(unittest.TestCase):
         self.assertEqual(stdout_output, "", f"Unexpected stdout: {stdout_output!r}")
 
 
+# ---------------------------------------------------------------------------
+# TestBearerAuth — middleware behavior in isolation
+# ---------------------------------------------------------------------------
+
+class TestBearerAuth(unittest.TestCase):
+
+    @staticmethod
+    def _client():
+        from starlette.applications import Starlette
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        from auth_middleware import BearerAuth
+
+        async def ok(_request):
+            return PlainTextResponse("ok")
+
+        async def healthz(_request):
+            return PlainTextResponse("ok")
+
+        app = Starlette(routes=[Route("/sse", ok), Route("/healthz", healthz)])
+        app.add_middleware(BearerAuth, token="secret")
+        return TestClient(app)
+
+    def test_missing_header_rejected(self):
+        self.assertEqual(self._client().get("/sse").status_code, 401)
+
+    def test_wrong_token_rejected(self):
+        r = self._client().get("/sse", headers={"authorization": "Bearer nope"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_correct_token_passes(self):
+        r = self._client().get("/sse", headers={"authorization": "Bearer secret"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text, "ok")
+
+    def test_healthz_bypasses_auth(self):
+        r = self._client().get("/healthz")
+        self.assertEqual(r.status_code, 200)
+
+    def test_constructor_rejects_empty_token(self):
+        from auth_middleware import BearerAuth
+        with self.assertRaises(ValueError):
+            BearerAuth(app=lambda *_: None, token="")
+
+
+# ---------------------------------------------------------------------------
+# TestServeStreamableHttp — wiring smoke test for the hosted transport
+# ---------------------------------------------------------------------------
+
+class TestServeStreamableHttp(unittest.TestCase):
+
+    def test_builder_exposes_healthz_and_mcp_routes(self):
+        """The Starlette app built for hosted mode must expose /healthz and /mcp."""
+        mod = _load_module()
+        app = mod._build_authenticated_streamable_http_app(token="test-token")
+        paths = {getattr(r, "path", None) for r in app.routes}
+        self.assertIn("/healthz", paths)
+        self.assertIn("/mcp", paths)
+
+    def test_builder_works_without_token(self):
+        """Bearer auth is optional — no token means no middleware, but /healthz still wired."""
+        mod = _load_module()
+        app = mod._build_authenticated_streamable_http_app(token=None)
+        paths = {getattr(r, "path", None) for r in app.routes}
+        self.assertIn("/healthz", paths)
+        self.assertIn("/mcp", paths)
+
+    def test_sse_transport_now_rejected(self):
+        """SSE transport was removed; selecting it must error rather than silently fall through.
+
+        main() reads MCP_TRANSPORT at call time, so the env patch has to
+        stay in effect *during* main() — not just during module reload.
+        """
+        mod = _load_module()
+        with patch.dict(os.environ, {"MCP_TRANSPORT": "sse"}, clear=False), \
+             self.assertRaises(ValueError):
+            mod.main()
+
+
 if __name__ == "__main__":
     unittest.main()

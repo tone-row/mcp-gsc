@@ -23,7 +23,17 @@ logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 # MCP
 from mcp.server.fastmcp import FastMCP
 
-mcp = FastMCP("gsc-server")
+# Read MCP_HOST/MCP_PORT at module load so FastMCP can pick the right
+# transport-security defaults: localhost auto-enables DNS rebinding
+# protection (good for local dev), 0.0.0.0 leaves it off (necessary in
+# production where the bearer-auth middleware is the actual gate).
+_MCP_HOST_AT_LOAD = os.environ.get("MCP_HOST", "127.0.0.1")
+try:
+    _MCP_PORT_AT_LOAD = int(os.environ.get("MCP_PORT", "3001"))
+except ValueError:
+    raise ValueError("MCP_PORT must be an integer")
+
+mcp = FastMCP("gsc-server", host=_MCP_HOST_AT_LOAD, port=_MCP_PORT_AT_LOAD)
 
 def _expand_path(path: Optional[str]) -> Optional[str]:
     """Expand ``~`` and environment variables in a path, returning None for empty input.
@@ -1656,8 +1666,47 @@ async def reauthenticate() -> str:
         return f"Error during reauthentication: {str(e)}"
 
 
+def _build_authenticated_streamable_http_app(token: Optional[str]):
+    """Build the Starlette app for streamable HTTP transport with /healthz.
+
+    If ``token`` is provided, requests to anything other than ``/healthz`` must
+    carry ``Authorization: Bearer <token>``. If ``token`` is None, the server
+    runs without auth (intended for local dev only).
+
+    Uses the public ``mcp.streamable_http_app()`` API (mcp[cli] >= 1.27.0).
+    Split out from ``_serve_streamable_http`` so tests can exercise construction
+    without binding a port.
+    """
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    app = mcp.streamable_http_app()
+
+    # Prepend /healthz so the health-check endpoint matches before the MCP
+    # routes. Starlette evaluates routes in order; insertion at index 0 wins.
+    async def healthz(_request):
+        return PlainTextResponse("ok")
+
+    app.routes.insert(0, Route("/healthz", endpoint=healthz))
+
+    if token:
+        from auth_middleware import BearerAuth
+        app.add_middleware(BearerAuth, token=token)
+
+    return app
+
+
+async def _serve_streamable_http(host: str, port: int, token: Optional[str]) -> None:
+    """Streamable HTTP transport, optionally wrapped with bearer-auth middleware."""
+    import uvicorn
+
+    app = _build_authenticated_streamable_http_app(token)
+    config = uvicorn.Config(app, host=host, port=port, log_level="info")
+    await uvicorn.Server(config).serve()
+
+
 def main():
-    """Entry point for the MCP server. Supports stdio (default) and SSE transports."""
+    """Entry point for the MCP server. Supports stdio and streamable HTTP transports."""
     transport = os.environ.get("MCP_TRANSPORT", "stdio").lower()
     host = os.environ.get("MCP_HOST", "127.0.0.1")
     try:
@@ -1665,14 +1714,25 @@ def main():
     except ValueError:
         raise ValueError("MCP_PORT must be an integer")
 
+    bearer = os.environ.get("MCP_BEARER_TOKEN", "").strip() or None
+
     if transport == "stdio":
         mcp.run(transport="stdio")
-    elif transport in {"sse", "http"}:
-        mcp.run(transport="sse", host=host, port=port)
+    elif transport in {"streamable-http", "http"}:
+        import asyncio
+        asyncio.run(_serve_streamable_http(host, port, bearer))
+    elif transport == "sse":
+        # SSE transport was removed when this server moved to mcp[cli] 1.27+.
+        # Modern MCP clients use streamable HTTP; clients that still need SSE
+        # should pin to a pre-OAuth-rewrite version of this fork.
+        raise ValueError(
+            "MCP_TRANSPORT=sse is no longer supported in this build. "
+            "Use 'streamable-http' (the URL endpoint moves from /sse to /mcp)."
+        )
     else:
         raise ValueError(
             f"Unknown MCP_TRANSPORT '{transport}'. "
-            "Use 'stdio' (default) or 'sse'."
+            "Use 'stdio' (default) or 'streamable-http'."
         )
 
 

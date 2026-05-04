@@ -1,0 +1,34 @@
+# Fly.io config for the hosted MCP-GSC server.
+#
+# Before first deploy:
+#   1. Change `app` to a globally unique name (Fly will reject duplicates).
+#   2. Pick a `primary_region` near you — `fly platform regions` lists options.
+#   3. Set the required secrets:
+#        fly secrets set MCP_BEARER_TOKEN="$(openssl rand -hex 32)"
+#        fly secrets set GSC_SERVICE_ACCOUNT_JSON="$(cat /path/to/service_account.json)"
+#
+# See README "Hosted deployment (Fly.io)" for the full walkthrough.
+
+app = "mcp-gsc-tone-row"
+primary_region = "iad"
+
+[build]
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 512

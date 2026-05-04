@@ -314,6 +314,7 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
 | `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable add/delete site and delete sitemap tools |
+| `MCP_BEARER_TOKEN` | Hosted only | — | Required for any internet-exposed deployment. Enables `Authorization: Bearer …` enforcement on `/sse` and exposes an unauthenticated `/healthz`. See **Hosted Deployment (Fly.io)**. |
 
 ---
 
@@ -411,14 +412,17 @@ The standard setup runs the server locally. This section is only for users who w
 ### HTTP Transport
 
 ```bash
-MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=3001 python gsc_server.py
+MCP_TRANSPORT=streamable-http MCP_HOST=0.0.0.0 MCP_PORT=3001 python gsc_server.py
 ```
+
+The MCP endpoint is mounted at `/mcp`. (Older SSE transport on `/sse` was removed when this repo moved to `mcp[cli]` 1.27.) Modern MCP clients use streamable HTTP; pin a pre-1.27 fork if you need SSE.
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_TRANSPORT` | `stdio` | Set to `sse` for network/remote use |
+| `MCP_TRANSPORT` | `stdio` | Set to `streamable-http` for network/remote use. `http` is accepted as an alias. |
 | `MCP_HOST` | `127.0.0.1` | Host to bind |
 | `MCP_PORT` | `3001` | Port to bind |
+| `MCP_BEARER_TOKEN` | — | If set, requires `Authorization: Bearer <token>` on every request and exposes `/healthz`. Recommended for any internet-exposed deployment. |
 
 ### Docker
 
@@ -426,7 +430,7 @@ MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=3001 python gsc_server.py
 docker build -t mcp-gsc .
 
 docker run \
-  -e MCP_TRANSPORT=sse \
+  -e MCP_TRANSPORT=streamable-http \
   -e MCP_HOST=0.0.0.0 \
   -e MCP_PORT=3001 \
   -e GSC_CREDENTIALS_PATH=/app/credentials.json \
@@ -434,6 +438,138 @@ docker run \
   -p 3001:3001 \
   mcp-gsc
 ```
+
+### Hosted Deployment (Fly.io)
+
+Run the server as a persistent HTTPS endpoint protected by a bearer token, so any MCP client that supports remote SSE servers can call it without a local install. Single-tenant by design — one operator, one token.
+
+> **Before you start:** the server speaks the modern **streamable HTTP** MCP transport (single `/mcp` endpoint). If your client only supports the older SSE transport, this build won't work — pin a pre-1.27 fork or upgrade your client.
+
+The entrypoint supports two auth modes. **OAuth is the recommended path right now** because Google's Search Console UI has a known bug where adding a service-account email returns "Failed to add user: email address not found" — the SA grant silently fails. OAuth bypasses this by acting as your own Google identity. When the upstream bug is fixed, you can switch to the SA path with no other changes.
+
+#### Option A — OAuth mode (recommended)
+
+##### 1. Configure the OAuth consent screen and client (one-time)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), pick (or create) a project, then **APIs & Services → Library** → enable **Google Search Console API**.
+2. **APIs & Services → OAuth consent screen**:
+   - **User type: External** (required for personal Gmail accounts; "Internal" is Workspace-only).
+   - Fill in app name (e.g. `mcp-gsc`), your support email, your developer email. Save.
+   - **Scopes** step → **Add or Remove Scopes** → search and add `https://www.googleapis.com/auth/webmasters` → Update → Save.
+   - **Test users** step → add your own Google account email (the one with GSC access). Save.
+3. **APIs & Services → Credentials → + Create Credentials → OAuth client ID**:
+   - **Application type: Desktop app**.
+   - Name it (e.g. `mcp-gsc local`). **Create**.
+   - Download the JSON. This is your `client_secrets.json`. Keep it safe; do not commit it.
+
+##### 2. Mint `token.json` locally (one-time per refresh-token cycle)
+
+```bash
+# From the repo root, with client_secrets.json at the path you just downloaded:
+GSC_OAUTH_CLIENT_SECRETS_FILE=/path/to/client_secrets.json \
+  uv run python gsc_server.py
+```
+
+This launches stdio mode, opens a browser for Google login, and writes a fresh `token.json` to the user config directory:
+
+- macOS: `~/Library/Application Support/mcp-gsc/token.json`
+- Linux: `~/.config/mcp-gsc/token.json`
+
+Confirm it works by running `list_properties` against the freshly minted token (kill the stdio server with Ctrl-C first):
+
+```bash
+GSC_OAUTH_CLIENT_SECRETS_FILE=/path/to/client_secrets.json \
+  uv run python -c "import asyncio, gsc_server; print(asyncio.run(gsc_server.list_properties()))"
+```
+
+You should see your real GSC properties listed. If not, the OAuth grant did not include the right scope or the right Google account.
+
+##### 3. Deploy to Fly
+
+```bash
+# Install flyctl: https://fly.io/docs/hands-on/install-flyctl/
+fly auth login
+
+# Edit fly.toml and change `app` to a globally unique name.
+fly apps create <your-app-name>
+
+fly secrets set MCP_BEARER_TOKEN="$(openssl rand -hex 32)"
+fly secrets set GSC_OAUTH_CLIENT_SECRETS_JSON="$(cat /path/to/client_secrets.json)"
+fly secrets set GSC_OAUTH_TOKEN_JSON="$(cat ~/Library/Application\ Support/mcp-gsc/token.json)"
+
+fly deploy
+```
+
+The entrypoint materializes both files inside the container at startup; no Fly Volume needed.
+
+##### Refresh-token expiry — the part you have to manage
+
+Refresh tokens minted by an OAuth app in **Testing** state expire after **7 days**. When that happens you'll see auth failures from the hosted server. Fix:
+
+```bash
+# Re-mint locally (browser flow):
+GSC_OAUTH_CLIENT_SECRETS_FILE=/path/to/client_secrets.json uv run python gsc_server.py
+# Ctrl-C after browser flow completes, then push the new token to Fly:
+fly secrets set GSC_OAUTH_TOKEN_JSON="$(cat ~/Library/Application\ Support/mcp-gsc/token.json)"
+```
+
+To get permanent refresh tokens you'd need to publish the OAuth consent screen to **Production**, which for the sensitive `webmasters` scope requires Google's verification process (typically days–weeks of paperwork). Worth doing only if you're committing to long-term hosted use.
+
+#### Option B — Service-account mode (currently blocked by Google's UI bug)
+
+Once Google fixes the "Failed to add user: email address not found" bug, this becomes the lower-maintenance path — service-account credentials don't expire.
+
+1. **APIs & Services → Service Accounts → Create Service Account** in the same project. Skip the "Grant access" steps. Open the new SA → **Keys → Add Key → Create New Key → JSON**. Save the file.
+2. Copy the SA email (`<name>@<project>.iam.gserviceaccount.com`).
+3. In [Search Console](https://search.google.com/search-console), open each property → **Settings → Users and permissions → Add User** → paste the SA email → grant **Full** access. *(This is the step Google's UI is currently rejecting.)*
+4. Deploy with the SA secret instead of the OAuth pair:
+   ```bash
+   fly secrets set GSC_SERVICE_ACCOUNT_JSON="$(cat /path/to/service_account.json)"
+   # Optional: clear the OAuth secrets so the SA branch wins
+   fly secrets unset GSC_OAUTH_CLIENT_SECRETS_JSON GSC_OAUTH_TOKEN_JSON
+   fly deploy
+   ```
+
+#### Verify the deployment
+
+```bash
+APP=https://<your-app>.fly.dev
+TOKEN=<your-bearer-token>
+
+curl -i $APP/healthz                                          # 200 ok
+curl -i -X POST $APP/mcp                                      # 401 unauthorized
+
+curl -i -X POST -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' \
+     -H 'Accept: application/json, text/event-stream' \
+     -d '{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+     $APP/mcp                                                  # 200 + initialize response
+```
+
+#### Wire into a client
+
+> **Note:** the exact JSON shape for remote MCP servers has changed between releases. Check your client's current docs before pasting verbatim.
+
+```json
+{
+  "mcpServers": {
+    "gsc": {
+      "url": "https://<your-app>.fly.dev/mcp",
+      "headers": { "Authorization": "Bearer <your-token>" }
+    }
+  }
+}
+```
+
+In your AI client, ask: *"Call get_capabilities"* (returns the tool list) then *"List my GSC properties"* (returns the properties the configured account has access to).
+
+#### Caveats
+
+- **OAuth refresh tokens expire after 7 days in Testing mode.** See "Refresh-token expiry" above. Plan to either re-mint weekly or invest in app verification — better still, switch the consent screen to **Internal** if your project is in a Google Workspace org (no expiry, no warnings).
+- **Scale-to-zero is partial.** `auto_stop_machines = "stop"` only stops the VM when no connections are open. Streamable HTTP can hold long-lived response streams, so if your MCP client keeps a session warm in the background, the machine stays warm and you pay full-time. Cost truly drops to ~$0 only between client sessions.
+- **Single shared bearer token.** No per-user identity, no granular revocation. Rotating means `fly secrets set MCP_BEARER_TOKEN=...` (rolling restart, drops sessions) and updating every client.
+- **Keep `GSC_ALLOW_DESTRUCTIVE` unset.** A leaked token plus destructive tools = an attacker can delete sites and sitemaps from your Search Console.
+- **DNS rebinding protection** is auto-enabled when the server binds localhost (so local dev is safe by default). When `MCP_HOST=0.0.0.0` (production) it stays off, and the bearer-auth middleware is the actual gate.
 
 ---
 
